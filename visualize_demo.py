@@ -2,6 +2,8 @@ import os
 import torch
 import torch.nn as nn
 import numpy as np
+import matplotlib
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from PIL import Image
 import argparse
@@ -190,7 +192,7 @@ def visualize_forward_diffusion(config, num_steps=10, output_path=None):
         plt.savefig(output_path, dpi=150, bbox_inches='tight')
         print(f"\n前向扩散过程图已保存到: {output_path}")
 
-    plt.show()
+    plt.close()
 
     print("\n" + "-" * 70)
     print("前向扩散过程说明:")
@@ -257,7 +259,7 @@ def visualize_beta_schedule(config, output_path=None):
         plt.savefig(output_path, dpi=150, bbox_inches='tight')
         print(f"\nBeta调度图已保存到: {output_path}")
 
-    plt.show()
+    plt.close()
 
     print("\n" + "-" * 70)
     print("参数说明:")

@@ -1,6 +1,8 @@
 import os
 import torch
 import numpy as np
+import matplotlib
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
 from PIL import Image
@@ -164,7 +166,6 @@ def main():
         from config import Config
         from data_loader import get_dataloader
         from ddpm import DiffusionProcess
-        import matplotlib.pyplot as plt
 
         config = Config(args.dataset)
         device = config.device
