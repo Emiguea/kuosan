@@ -130,9 +130,11 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Visualize generated images and create animations")
     parser.add_argument("--images", type=str, help="Path to generated images .pt file")
     parser.add_argument("--intermediate_dir", type=str, help="Directory containing intermediate step files")
+    parser.add_argument("--forward_diffusion", action="store_true", help="Visualize forward diffusion (noise adding) process")
     parser.add_argument("--dataset", type=str, default="MNIST", choices=["MNIST", "CIFAR10"])
     parser.add_argument("--output_dir", type=str, default="./outputs")
     parser.add_argument("--nrow", type=int, default=4)
+    parser.add_argument("--num_steps", type=int, default=10, help="Number of steps for forward diffusion visualization")
     parser.add_argument("--animation_format", type=str, default="gif", choices=["gif", "mp4"])
     return parser.parse_args()
 
@@ -155,6 +157,63 @@ def main():
             nrow=args.nrow,
             dataset_name=args.dataset
         )
+
+    if args.forward_diffusion:
+        print(f"Visualizing forward diffusion process for {args.dataset}...")
+
+        from config import Config
+        from data_loader import get_dataloader
+        from ddpm import DiffusionProcess
+        import matplotlib.pyplot as plt
+
+        config = Config(args.dataset)
+        device = config.device
+
+        dataloader = get_dataloader(config, train=True)
+        data_iter = iter(dataloader)
+        images, _ = next(data_iter)
+        x_0 = images[0:1].to(device)
+
+        diffusion = DiffusionProcess(config)
+
+        steps = torch.linspace(0, config.timesteps - 1, args.num_steps, dtype=torch.long, device=device)
+
+        noisy_images = []
+        for t in steps:
+            t_tensor = torch.tensor([t], device=device, dtype=torch.long)
+            x_noisy, _ = diffusion.forward_diffusion_sample(x_0, t_tensor)
+            noisy_images.append(x_noisy)
+
+        images_tensor = torch.cat(noisy_images, dim=0)
+
+        noisy_images_np = []
+        for img in images_tensor:
+            img = img.detach().cpu()
+            img = (img + 1.0) / 2.0
+            img = torch.clamp(img, 0.0, 1.0)
+            if img.dim() == 3:
+                img = img.permute(1, 2, 0).numpy()
+            img = (img * 255).astype(np.uint8)
+            noisy_images_np.append(img)
+
+        fig, axes = plt.subplots(1, args.num_steps, figsize=(20, 3))
+
+        for i, (ax, img, step) in enumerate(zip(axes, noisy_images_np, steps.cpu().numpy())):
+            if len(img.shape) == 2 or img.shape[2] == 1:
+                ax.imshow(img.squeeze(), cmap='gray')
+            else:
+                ax.imshow(img)
+            sqrt_alpha_hat = torch.sqrt(diffusion.alpha_hat[step]).item()
+            ax.set_title(f't={step}\n√α̅={sqrt_alpha_hat:.3f}', fontsize=9)
+            ax.axis('off')
+
+        plt.suptitle(f'Forward Diffusion: Clean to Noisy (t=0 → t={config.timesteps-1})', fontsize=14, y=1.02)
+        plt.tight_layout()
+
+        output_path = os.path.join(args.output_dir, "forward_diffusion.png")
+        plt.savefig(output_path, dpi=150, bbox_inches='tight')
+        print(f"Forward diffusion visualization saved to: {output_path}")
+        plt.close()
 
 
 if __name__ == "__main__":
