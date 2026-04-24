@@ -157,7 +157,7 @@ def demo_interpolation(ddpm, config, output_dir, num_interpolations=10, method='
     return interpolated_images, z1, z2
 
 
-def demo_batch_generation(ddpm, config, output_dir, total_samples=100, batch_size=32):
+def demo_batch_generation(ddpm, config, output_dir, total_samples=100, batch_size=16, max_gpu_batch=4):
     """演示批量生成优化
 
     Args:
@@ -165,7 +165,8 @@ def demo_batch_generation(ddpm, config, output_dir, total_samples=100, batch_siz
         config: 配置
         output_dir: 输出目录
         total_samples: 总生成数量
-        batch_size: 每批数量
+        batch_size: 逻辑批次数
+        max_gpu_batch: GPU上实际并行处理的最大数量（根据GPU显存调整）
     """
     print(f"\n{'='*70}")
     print("批量生成优化演示")
@@ -173,60 +174,122 @@ def demo_batch_generation(ddpm, config, output_dir, total_samples=100, batch_siz
 
     os.makedirs(output_dir, exist_ok=True)
 
-    print(f"\n使用批量优化生成 {total_samples} 张图像...")
-    print(f"每批大小: {batch_size}")
+    print(f"\n配置:")
+    print(f"  总样本数: {total_samples}")
+    print(f"  逻辑批次大小: {batch_size}")
+    print(f"  GPU并行数量: {max_gpu_batch}")
+
+    use_disk_saving = total_samples > 200
+
+    if use_disk_saving:
+        print(f"  保存模式: 渐进式保存到磁盘 (避免内存溢出)")
+    else:
+        print(f"  保存模式: 内存返回")
 
     import time
     start_time = time.time()
 
-    all_samples = ddpm.sample_batch_optimized(
-        total_samples=total_samples,
-        batch_size=batch_size,
-        save_intermediate=True
-    )
+    try:
+        if use_disk_saving:
+            output_path = os.path.join(output_dir, f"batch_{total_samples}.pt")
+            print(f"\n开始批量生成，结果将保存到: {output_path}")
 
-    if isinstance(all_samples, tuple):
-        all_samples, intermediate = all_samples
+            saved_paths = ddpm.sample_batch_optimized(
+                total_samples=total_samples,
+                batch_size=batch_size,
+                max_gpu_batch=max_gpu_batch,
+                save_intermediate=True,
+                output_path=output_path,
+                clear_cuda_cache=True
+            )
+
+            print(f"\n已保存 {len(saved_paths)} 个文件:")
+            for path in saved_paths[:5]:
+                print(f"  - {path}")
+            if len(saved_paths) > 5:
+                print(f"  - ... 还有 {len(saved_paths) - 5} 个文件")
+
+            all_samples = None
+            intermediate = None
+
+        else:
+            print(f"\n开始批量生成，结果将返回内存...")
+
+            result = ddpm.sample_batch_optimized(
+                total_samples=total_samples,
+                batch_size=batch_size,
+                max_gpu_batch=max_gpu_batch,
+                save_intermediate=True,
+                clear_cuda_cache=True
+            )
+
+            if isinstance(result, tuple):
+                all_samples, intermediate = result
+            else:
+                all_samples = result
+                intermediate = None
+
+    except RuntimeError as e:
+        print(f"\n错误: {e}")
+        print(f"\n建议:")
+        print(f"  1. 减小 max_gpu_batch 参数 (当前: {max_gpu_batch})")
+        print(f"  2. 如果生成大量样本(>200)，设置 output_path 进行渐进式保存")
+        print(f"  3. 检查GPU显存是否足够")
+        raise
 
     elapsed = time.time() - start_time
 
-    print(f"\n生成完成!")
-    print(f"总数量: {len(all_samples)} 张")
-    print(f"耗时: {elapsed:.2f} 秒")
-    print(f"平均速度: {len(all_samples)/elapsed:.2f} 张/秒")
+    if all_samples is not None:
+        print(f"\n生成完成!")
+        print(f"总数量: {len(all_samples)} 张")
+        print(f"耗时: {elapsed:.2f} 秒")
+        print(f"平均速度: {len(all_samples)/elapsed:.2f} 张/秒")
 
-    torch.save(all_samples, os.path.join(output_dir, f"batch_{total_samples}_samples.pt"))
-    print(f"\n批量样本已保存到: {os.path.join(output_dir, f'batch_{total_samples}_samples.pt')}")
+        torch.save(all_samples, os.path.join(output_dir, f"batch_{total_samples}_samples.pt"))
+        print(f"\n批量样本已保存到: {os.path.join(output_dir, f'batch_{total_samples}_samples.pt')}")
 
-    n_preview = min(16, total_samples)
-    preview_indices = torch.randperm(total_samples)[:n_preview]
-    preview_images = all_samples[preview_indices]
+        n_preview = min(16, total_samples)
+        preview_indices = torch.randperm(total_samples)[:n_preview]
+        preview_images = all_samples[preview_indices]
 
-    grid_img = create_image_grid(preview_images, nrow=4, dataset_name=config.dataset_name)
+        grid_img = create_image_grid(preview_images, nrow=4, dataset_name=config.dataset_name)
 
-    if len(grid_img.shape) == 2 or grid_img.shape[2] == 1:
-        im = Image.fromarray(grid_img.squeeze(), "L")
+        if len(grid_img.shape) == 2 or grid_img.shape[2] == 1:
+            im = Image.fromarray(grid_img.squeeze(), "L")
+        else:
+            im = Image.fromarray(grid_img)
+
+        preview_path = os.path.join(output_dir, "batch_preview.png")
+        im.save(preview_path)
+        print(f"预览图已保存到: {preview_path}")
     else:
-        im = Image.fromarray(grid_img)
-
-    preview_path = os.path.join(output_dir, "batch_preview.png")
-    im.save(preview_path)
-    print(f"预览图已保存到: {preview_path}")
+        print(f"\n生成完成!")
+        print(f"总数量: {total_samples} 张")
+        print(f"耗时: {elapsed:.2f} 秒")
+        print(f"平均速度: {total_samples/elapsed:.2f} 张/秒")
+        print(f"\n注意: 样本已渐进式保存到磁盘，请检查 {output_dir}")
 
     print("\n" + "-" * 70)
     print("批量生成优化说明:")
     print("-" * 70)
-    print("1. GPU并行处理:")
-    print("   - 同一批次中的多张图像在GPU上并行去噪")
-    print("   - 大大提高生成效率")
+    print("1. 双层分批策略:")
+    print("   - 逻辑批次 (batch_size): 较大批次，用于进度管理")
+    print("   - GPU并行 (max_gpu_batch): 实际在GPU上并行的数量")
+    print("   - 对于小显存GPU，建议 max_gpu_batch=2 或 4")
     print("")
-    print("2. 分批策略:")
-    print("   - 当需要生成大量图像时，分批处理避免GPU内存溢出")
-    print("   - 每批处理 batch_size 张图像")
+    print("2. 内存管理:")
+    print("   - 每批处理后将结果移到CPU")
+    print("   - 清理CUDA缓存 (torch.cuda.empty_cache())")
+    print("   - 大量样本时建议渐进式保存到磁盘")
     print("")
-    print("3. 性能提升:")
-    print("   - 批量生成比逐张生成快数十倍")
-    print("   - 充分利用GPU并行计算能力")
+    print("3. 错误恢复:")
+    print("   - 检测到GPU内存不足时自动减小批次重试")
+    print("   - 提供明确的错误信息和建议")
+    print("")
+    print("4. 使用建议:")
+    print("   - 少量样本 (<200): 直接内存返回")
+    print("   - 大量样本 (>200): 使用 output_path 渐进式保存")
+    print("   - 小显存GPU: 设置 max_gpu_batch=2 或 4")
     print("=" * 70)
 
     return all_samples

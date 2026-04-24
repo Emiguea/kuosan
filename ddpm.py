@@ -225,44 +225,186 @@ class DDPM(nn.Module):
         return x
 
     @torch.no_grad()
-    def sample_batch_optimized(self, total_samples, batch_size=None, save_intermediate=False):
-        """优化的批量生成 - 一次生成多张图，GPU并行处理
+    def sample_batch_optimized(self, total_samples, batch_size=None, save_intermediate=False,
+                                output_path=None, max_gpu_batch=8, clear_cuda_cache=True):
+        """优化的批量生成 - 一次生成多张图，GPU并行处理，优化内存管理
+
+        注意: 对于大量图像生成，建议设置 output_path 进行渐进式保存，避免内存溢出
 
         Args:
             total_samples: 总共要生成的图像数量
-            batch_size: 每批处理的数量，默认使用配置中的值
+            batch_size: 每批处理的数量（逻辑批次）
             save_intermediate: 是否保存中间步骤（仅对第一批次有效）
+            output_path: 如果提供，将分批保存到磁盘，而不是全部保存在内存中
+            max_gpu_batch: GPU上实际并行处理的最大数量（根据GPU显存调整）
+            clear_cuda_cache: 每批处理后是否清理CUDA缓存
 
         Returns:
-            所有生成的图像张量 [total_samples, C, H, W]
+            如果 output_path 为 None: 返回所有生成的图像张量 [total_samples, C, H, W]
+            如果 output_path 不为 None: 返回保存的文件路径列表
         """
-        if batch_size is None:
-            batch_size = min(self.config.batch_size, total_samples)
+        import os
 
-        all_samples = []
-        intermediate = None
+        if batch_size is None:
+            batch_size = min(16, total_samples)
+
+        max_gpu_batch = min(max_gpu_batch, batch_size)
 
         num_batches = (total_samples + batch_size - 1) // batch_size
 
-        for batch_idx in range(num_batches):
-            current_batch_size = min(batch_size, total_samples - batch_idx * batch_size)
+        print(f"\n批量生成配置:")
+        print(f"  总样本数: {total_samples}")
+        print(f"  逻辑批次大小: {batch_size}")
+        print(f"  GPU并行数量: {max_gpu_batch}")
+        print(f"  总批次数: {num_batches}")
+        if output_path:
+            print(f"  输出路径: {output_path} (渐进式保存)")
+        else:
+            print(f"  输出模式: 内存返回 (对于大量样本可能导致内存溢出)")
 
-            if batch_idx == 0 and save_intermediate:
-                samples, inter = self.sample(current_batch_size, save_intermediate=True)
+        all_samples_cpu = []
+        saved_paths = []
+        intermediate = None
+
+        for batch_idx in range(num_batches):
+            start_idx = batch_idx * batch_size
+            current_batch_size = min(batch_size, total_samples - start_idx)
+
+            print(f"\n处理批次 [{batch_idx + 1}/{num_batches}]")
+            print(f"  范围: {start_idx} - {min(start_idx + current_batch_size, total_samples) - 1}")
+            print(f"  大小: {current_batch_size}")
+
+            try:
+                if batch_idx == 0 and save_intermediate:
+                    samples, inter = self._sample_large_batch(
+                        current_batch_size, max_gpu_batch, save_intermediate=True
+                    )
+                    intermediate = inter
+                else:
+                    samples = self._sample_large_batch(
+                        current_batch_size, max_gpu_batch, save_intermediate=False
+                    )
+
+                if output_path:
+                    base, ext = os.path.splitext(output_path)
+                    batch_output = f"{base}_batch_{batch_idx:04d}{ext}"
+                    torch.save(samples.cpu(), batch_output)
+                    saved_paths.append(batch_output)
+                    print(f"  批次已保存到: {batch_output}")
+                else:
+                    all_samples_cpu.append(samples.cpu())
+                    print(f"  批次已添加到内存列表 (当前内存累积: {len(all_samples_cpu)} 批)")
+
+                del samples
+                if clear_cuda_cache and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                    print(f"  CUDA缓存已清理")
+
+            except RuntimeError as e:
+                if "out of memory" in str(e).lower() or "CUDA" in str(e):
+                    print(f"\n警告: GPU内存不足!")
+                    print(f"错误: {e}")
+                    print(f"建议: 减小 max_gpu_batch 参数 (当前: {max_gpu_batch})")
+
+                    if max_gpu_batch > 1:
+                        new_max_batch = max(1, max_gpu_batch // 2)
+                        print(f"尝试用更小的批次重试: {new_max_batch}")
+
+                        if batch_idx == 0 and save_intermediate:
+                            samples, inter = self._sample_large_batch(
+                                current_batch_size, new_max_batch, save_intermediate=True
+                            )
+                            intermediate = inter
+                        else:
+                            samples = self._sample_large_batch(
+                                current_batch_size, new_max_batch, save_intermediate=False
+                            )
+
+                        if output_path:
+                            base, ext = os.path.splitext(output_path)
+                            batch_output = f"{base}_batch_{batch_idx:04d}{ext}"
+                            torch.save(samples.cpu(), batch_output)
+                            saved_paths.append(batch_output)
+                        else:
+                            all_samples_cpu.append(samples.cpu())
+
+                        del samples
+                        if clear_cuda_cache and torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                    else:
+                        raise RuntimeError(f"即使 batch_size=1 也内存不足。请检查GPU显存。错误: {e}")
+                else:
+                    raise
+
+            if (batch_idx + 1) % max(1, num_batches // 10) == 0 or batch_idx == num_batches - 1:
+                total_generated = min((batch_idx + 1) * batch_size, total_samples)
+                print(f"\n进度: [{total_generated}/{total_samples}] 图像已生成")
+
+        if output_path:
+            if save_intermediate and intermediate is not None:
+                inter_path = f"{base}_intermediate.pt"
+                torch.save(intermediate, inter_path)
+                print(f"\n中间步骤已保存到: {inter_path}")
+                saved_paths.append(inter_path)
+            return saved_paths
+
+        if all_samples_cpu:
+            print(f"\n合并 {len(all_samples_cpu)} 个批次...")
+            all_samples = torch.cat(all_samples_cpu, dim=0)
+            print(f"合并完成，最终形状: {all_samples.shape}")
+
+            if save_intermediate and intermediate is not None:
+                return all_samples, intermediate
+            return all_samples
+
+        return None
+
+    @torch.no_grad()
+    def _sample_large_batch(self, n_samples, max_parallel, save_intermediate=False):
+        """内部方法: 分小批次处理大量样本，避免GPU内存溢出
+
+        Args:
+            n_samples: 总样本数
+            max_parallel: GPU上最大并行数
+            save_intermediate: 是否保存中间步骤（仅第一批）
+
+        Returns:
+            生成的样本 [n_samples, C, H, W]
+        """
+        if n_samples <= max_parallel:
+            if save_intermediate:
+                return self.sample(n_samples, save_intermediate=True)
+            else:
+                return self.sample(n_samples, save_intermediate=False)
+
+        num_sub_batches = (n_samples + max_parallel - 1) // max_parallel
+        all_sub_samples = []
+        intermediate = None
+
+        for sub_idx in range(num_sub_batches):
+            sub_start = sub_idx * max_parallel
+            sub_size = min(max_parallel, n_samples - sub_start)
+
+            if sub_idx == 0 and save_intermediate:
+                sub_samples, inter = self.sample(sub_size, save_intermediate=True)
                 intermediate = inter
             else:
-                samples = self.sample(current_batch_size, save_intermediate=False)
+                sub_samples = self.sample(sub_size, save_intermediate=False)
 
-            all_samples.append(samples)
+            all_sub_samples.append(sub_samples.cpu())
 
-            if (batch_idx + 1) % 5 == 0 or batch_idx == num_batches - 1:
-                print(f"Generated [{batch_idx + 1}/{num_batches}] batches, total {min((batch_idx + 1) * batch_size, total_samples)}/{total_samples} images")
+            del sub_samples
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
-        all_samples = torch.cat(all_samples, dim=0)
+            if num_sub_batches > 5:
+                if (sub_idx + 1) % max(1, num_sub_batches // 5) == 0:
+                    print(f"  子批次进度: [{sub_idx + 1}/{num_sub_batches}]")
+
+        all_samples = torch.cat(all_sub_samples, dim=0)
 
         if save_intermediate and intermediate is not None:
             return all_samples, intermediate
-
         return all_samples
 
     @torch.no_grad()
